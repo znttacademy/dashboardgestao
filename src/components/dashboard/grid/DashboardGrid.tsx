@@ -1,0 +1,131 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+// @ts-ignore - default export missing types alias
+import RGL, { Responsive, WidthProvider } from "react-grid-layout";
+import "react-grid-layout/css/styles.css";
+import "react-resizable/css/styles.css";
+import { WidgetRenderer } from "./WidgetRenderer";
+import { Button } from "@/components/ui/button";
+import { Plus, X } from "lucide-react";
+import type { DashboardView } from "@/hooks/useDashboardViews";
+import { getWidgetDef } from "@/lib/widgetCatalog";
+import type { Sale } from "@/hooks/useSales";
+
+const ResponsiveGrid = WidthProvider(Responsive);
+
+interface Props {
+  view: DashboardView;
+  isEditing: boolean;
+  onChange: (layout: any[], widgets: any[]) => void;
+  onAddClick: () => void;
+  onEditSale: (s: Sale) => void;
+}
+
+// System widgets always appended at the end (not persisted in view.widgets)
+const SYSTEM_TAIL = [
+  { id: "__sys_budget", type: "budget_bm", title: "Análise de Orçamento", config: {}, layoutDefault: { w: 12, h: 5 } },
+  { id: "__sys_campaigns", type: "campaigns_detail", title: "Detalhamento por Campanha", config: {}, layoutDefault: { w: 12, h: 6 } },
+  { id: "__sys_ask_ai", type: "ask_ai", title: "Pergunte à IA", config: {}, layoutDefault: { w: 12, h: 4 } },
+];
+
+export function DashboardGrid({ view, isEditing, onChange, onAddClick, onEditSale }: Props) {
+  // Local state mirrors the persisted view, with auto-debounced save via onChange.
+  const [layout, setLayout] = useState<any[]>(view.layout || []);
+  const [widgets, setWidgets] = useState<any[]>(view.widgets || []);
+  const saveTimer = useRef<any>(null);
+
+  useEffect(() => {
+    setLayout(view.layout || []);
+    setWidgets(view.widgets || []);
+  }, [view.id]);
+
+  function scheduleSave(nextLayout: any[], nextWidgets: any[]) {
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(() => onChange(nextLayout, nextWidgets), 800);
+  }
+
+  // Build display layout: persisted widgets + system tail
+  const fullLayout = useMemo(() => {
+    const ids = new Set((widgets || []).map((w) => w.id));
+    const baseLayout = layout.filter((l) => ids.has(l.i));
+    const maxY = baseLayout.reduce((m, l) => Math.max(m, l.y + l.h), 0);
+    let y = maxY;
+    const tail = SYSTEM_TAIL.map((s, i) => {
+      const item = { i: s.id, x: 0, y: y, w: s.layoutDefault.w, h: s.layoutDefault.h, static: true };
+      y += s.layoutDefault.h;
+      return item;
+    });
+    return [...baseLayout, ...tail];
+  }, [layout, widgets]);
+
+  const fullWidgets = useMemo(() => [...widgets, ...SYSTEM_TAIL], [widgets]);
+
+  function onLayoutChange(next: any[]) {
+    if (!isEditing) return;
+    // strip system widgets
+    const userOnly = next.filter((l) => !l.i.startsWith("__sys_"));
+    setLayout(userOnly);
+    scheduleSave(userOnly, widgets);
+  }
+
+  function removeWidget(id: string) {
+    const nextWidgets = widgets.filter((w) => w.id !== id);
+    const nextLayout = layout.filter((l) => l.i !== id);
+    setWidgets(nextWidgets);
+    setLayout(nextLayout);
+    scheduleSave(nextLayout, nextWidgets);
+  }
+
+  return (
+    <div className="relative">
+      {isEditing && (
+        <div className="sticky top-0 z-30 flex justify-end mb-2">
+          <Button size="sm" onClick={onAddClick} className="gap-1.5 shadow">
+            <Plus className="h-3.5 w-3.5" /> Adicionar widget
+          </Button>
+        </div>
+      )}
+      <ResponsiveGrid
+        className="layout"
+        layouts={{ lg: fullLayout, md: fullLayout, sm: fullLayout, xs: fullLayout }}
+        breakpoints={{ lg: 1200, md: 996, sm: 768, xs: 480 }}
+        cols={{ lg: 12, md: 12, sm: 6, xs: 2 }}
+        rowHeight={60}
+        margin={[12, 12]}
+        isDraggable={isEditing}
+        isResizable={isEditing}
+        onLayoutChange={onLayoutChange}
+        draggableCancel=".no-drag,button,input,select,textarea,a"
+      >
+        {fullWidgets.map((w) => {
+          const isSystem = w.id.startsWith("__sys_");
+          return (
+            <div key={w.id} className="overflow-hidden">
+              {isEditing && !isSystem && (
+                <button
+                  onClick={() => removeWidget(w.id)}
+                  className="no-drag absolute top-1 right-1 z-20 h-6 w-6 rounded-full bg-destructive/90 text-destructive-foreground flex items-center justify-center hover:bg-destructive shadow"
+                  aria-label="Remover"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+              <div className="h-full w-full no-drag-children">
+                <WidgetRenderer type={w.type} title={w.title} config={w.config || {}} onEditSale={onEditSale} />
+              </div>
+            </div>
+          );
+        })}
+      </ResponsiveGrid>
+    </div>
+  );
+}
+
+export function buildWidgetFromDef(typeKey: string): { widget: any; layout: any } | null {
+  const def = getWidgetDef(typeKey as any);
+  if (!def) return null;
+  const id = `${typeKey}_${Date.now().toString(36)}_${Math.floor(Math.random() * 1000)}`;
+  return {
+    widget: { id, type: def.type, title: def.title, config: { ...def.defaultConfig } },
+    layout: { i: id, x: 0, y: 9999, w: def.defaultLayout.w, h: def.defaultLayout.h, minW: def.defaultLayout.minW, minH: def.defaultLayout.minH },
+  };
+}

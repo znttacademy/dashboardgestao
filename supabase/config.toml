@@ -1,0 +1,4 @@
+project_id = "tpseftxktzhwthekydac"
+
+[functions.sync-meta-balance]
+verify_jwt = false
