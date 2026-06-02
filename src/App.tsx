@@ -75,7 +75,7 @@ const App = () => (
         <PlatformBrandingProvider />
         <Toaster />
         <Sonner />
-        <BrowserRouter>
+        <BrowserRouter basename="/dashboardgestao">
           <AuthProvider>
             <Routes>
               <Route path="/auth" element={<AuthRoute />} />
