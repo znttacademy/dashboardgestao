@@ -50,6 +50,43 @@ function asArray(value: unknown): any[] {
   return Array.isArray(value) ? value : [];
 }
 
+function toNum(v: unknown): number {
+  if (v == null) return 0;
+  if (typeof v === "number") return isFinite(v) ? v : 0;
+  // Aceita "1.234,56" (pt-BR) e "1234.56"
+  const s = String(v).trim().replace(/\s/g, "");
+  if (!s) return 0;
+  const normalized = s.includes(",") && s.lastIndexOf(",") > s.lastIndexOf(".")
+    ? s.replace(/\./g, "").replace(",", ".")
+    : s.replace(/,/g, "");
+  const n = parseFloat(normalized);
+  return isFinite(n) ? n : 0;
+}
+
+/**
+ * Extrai o valor do deal do RD CRM de forma resiliente. O `amount_total` da
+ * listagem costuma vir 0/null quando o valor está nos produtos ou em
+ * amount_unique/amount_montly. Tenta, em ordem: amount_total → soma de
+ * deal_products → amount_unique → amount_montly.
+ */
+function extractDealAmount(d: any): number {
+  const total = toNum(d?.amount_total ?? d?.amount);
+  if (total > 0) return total;
+  const products = asArray(d?.deal_products);
+  const fromProducts = products.reduce((sum, p) => {
+    const line = toNum(p?.total ?? p?.total_price);
+    if (line > 0) return sum + line;
+    const price = toNum(p?.price ?? p?.base_price ?? p?.unit_price);
+    const qty = toNum(p?.amount ?? p?.quantity) || 1;
+    return sum + price * qty;
+  }, 0);
+  if (fromProducts > 0) return fromProducts;
+  const unique = toNum(d?.amount_unique);
+  if (unique > 0) return unique;
+  const monthly = toNum(d?.amount_montly ?? d?.amount_monthly);
+  return monthly > 0 ? monthly : 0;
+}
+
 function isWonDeal(d: any): boolean {
   if (d.win === true) return true;
   const stage = (d.deal_stage?.name || "").toLowerCase();
@@ -338,7 +375,7 @@ Deno.serve(async (req) => {
 
     async function persistDeal(d: any) {
       const rdDealId = String(d.id || d._id);
-      const amountTotal = parseFloat(d.amount_total || d.amount || "0") || 0;
+      const amountTotal = extractDealAmount(d);
       const won = isWonDeal(d);
       const lost = d.win === false || (d.deal_lost_reason != null && !won);
       const stageName = d.deal_stage?.name || null;

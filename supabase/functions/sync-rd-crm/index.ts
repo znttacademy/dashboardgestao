@@ -17,6 +17,42 @@ function normalize(str: string): string {
     .trim();
 }
 
+function toNum(v: unknown): number {
+  if (v == null) return 0;
+  if (typeof v === "number") return isFinite(v) ? v : 0;
+  const s = String(v).trim().replace(/\s/g, "");
+  if (!s) return 0;
+  const normalized = s.includes(",") && s.lastIndexOf(",") > s.lastIndexOf(".")
+    ? s.replace(/\./g, "").replace(",", ".")
+    : s.replace(/,/g, "");
+  const n = parseFloat(normalized);
+  return isFinite(n) ? n : 0;
+}
+
+/**
+ * Extrai o valor do deal do RD CRM de forma resiliente. O `amount_total` da
+ * listagem costuma vir 0/null quando o valor está nos produtos ou em
+ * amount_unique/amount_montly. Tenta, em ordem: amount_total → soma de
+ * deal_products → amount_unique → amount_montly.
+ */
+function extractDealAmount(d: any): number {
+  const total = toNum(d?.amount_total ?? d?.amount);
+  if (total > 0) return total;
+  const products = Array.isArray(d?.deal_products) ? d.deal_products : [];
+  const fromProducts = products.reduce((sum: number, p: any) => {
+    const line = toNum(p?.total ?? p?.total_price);
+    if (line > 0) return sum + line;
+    const price = toNum(p?.price ?? p?.base_price ?? p?.unit_price);
+    const qty = toNum(p?.amount ?? p?.quantity) || 1;
+    return sum + price * qty;
+  }, 0);
+  if (fromProducts > 0) return fromProducts;
+  const unique = toNum(d?.amount_unique);
+  if (unique > 0) return unique;
+  const monthly = toNum(d?.amount_montly ?? d?.amount_monthly);
+  return monthly > 0 ? monthly : 0;
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
@@ -50,36 +86,12 @@ Deno.serve(async (req) => {
       });
     }
 
-    // Filter by pipeline — only process "Instituto Carla Rezende"
-    const pipeline = doc.deal_pipeline || doc.pipeline || {};
-    const pipelineName = (pipeline.name || "").toLowerCase();
-    console.log("Deal pipeline:", pipeline.name || "unknown");
-    if (!pipelineName.includes("instituto carla rezende")) {
-      console.log("Skipping deal from pipeline:", pipeline.name);
-      return new Response(JSON.stringify({ ok: true, skipped: true, reason: "wrong pipeline" }), {
-        status: 200,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    // Only process won deals
-    const isWon = doc.win === true;
-    const stageName = (doc.deal_stage?.name || "").toLowerCase();
-    const isWonByStage = stageName.includes("venda realizada") || stageName.includes("ganho") || stageName.includes("won") || stageName.includes("fechado");
-
-    if (!isWon && !isWonByStage) {
-      console.log("Skipping deal — not won. Stage:", doc.deal_stage?.name || "unknown", "win:", doc.win);
-      return new Response(JSON.stringify({ ok: true, skipped: true, reason: "deal not won" }), {
-        status: 200,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
+    // Autentica via webhook_secret e resolve a integração/usuário ANTES de
+    // filtrar por pipeline, para suportar múltiplos CRMs/contas.
     const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
     const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
     const supabase = createClient(supabaseUrl, serviceRoleKey);
 
-    // Find active integration — webhook secret is REQUIRED and must match.
     const webhookSecret = req.headers.get("x-webhook-secret") || null;
     if (!webhookSecret) {
       console.warn("Rejecting RD webhook: missing x-webhook-secret header");
@@ -113,8 +125,59 @@ Deno.serve(async (req) => {
     }
 
     const userId = integration.user_id;
+
+    // Resolve o funil pelo pipeline do deal. Aceita QUALQUER pipeline que o
+    // usuário tenha cadastrado como rd_funnel (multi-CRM / multi-conta), em vez
+    // de um cliente fixo.
+    const pipeline = doc.deal_pipeline || doc.pipeline || {};
+    const pipelineId = pipeline.id ? String(pipeline.id)
+      : (doc.deal_pipeline_id ? String(doc.deal_pipeline_id) : null);
+    const pipelineName = (pipeline.name || "").toLowerCase();
+    console.log("Deal pipeline:", pipeline.name || "unknown", "id:", pipelineId);
+
+    const { data: userFunnels } = await supabase
+      .from("rd_funnels")
+      .select("id, ad_account_id, rd_funnel_id, utm_campaign_pattern, name, is_active")
+      .eq("user_id", userId)
+      .eq("is_active", true);
+    const funnelList = userFunnels || [];
+
+    let matchedFunnel = pipelineId
+      ? funnelList.find((f: any) => f.rd_funnel_id && String(f.rd_funnel_id) === pipelineId)
+      : null;
+    if (!matchedFunnel && pipelineName) {
+      matchedFunnel = funnelList.find((f: any) => (f.name || "").toLowerCase() === pipelineName);
+    }
+
+    // Pipeline legado mantido como fallback sempre-aceito (compatibilidade com
+    // o comportamento anterior, que processava apenas este cliente).
+    const isLegacyPipeline = pipelineName.includes("instituto carla rezende");
+
+    // Se o usuário cadastrou funis e este pipeline não corresponde a nenhum
+    // (nem ao legado), ignora — evita ingerir deals de pipelines não monitorados.
+    if (funnelList.length > 0 && !matchedFunnel && !isLegacyPipeline) {
+      console.log("Skipping deal — pipeline não cadastrado:", pipeline.name, pipelineId);
+      return new Response(JSON.stringify({ ok: true, skipped: true, reason: "pipeline not registered" }), {
+        status: 200,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // Processa apenas deals ganhos.
+    const isWon = doc.win === true;
+    const stageName = (doc.deal_stage?.name || "").toLowerCase();
+    const isWonByStage = stageName.includes("venda realizada") || stageName.includes("ganho") || stageName.includes("won") || stageName.includes("fechado");
+
+    if (!isWon && !isWonByStage) {
+      console.log("Skipping deal — not won. Stage:", doc.deal_stage?.name || "unknown", "win:", doc.win);
+      return new Response(JSON.stringify({ ok: true, skipped: true, reason: "deal not won" }), {
+        status: 200,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
     const rdDealId = String(doc.id);
-    const amountTotal = parseFloat(doc.amount_total || doc.amount || "0") || 0;
+    const amountTotal = extractDealAmount(doc);
 
     // Contact info
     const contact = doc.contact || {};
@@ -218,9 +281,11 @@ Deno.serve(async (req) => {
     const utm_term = getUtm("term");
 
     let matched_campaign_id: string | null = null;
-    let match_method: string | null = null;
-    let rd_funnel_id_resolved: string | null = null;
-    const adAccountIdFixed = "2e3aedf0-5934-4d13-a44b-962c8ff6587a";
+    let match_method: string | null = matchedFunnel ? "pipeline" : null;
+    // Já resolvido pelo pipeline acima; UTM pode refinar adiante.
+    let rd_funnel_id_resolved: string | null = matchedFunnel?.id || null;
+    // Conta vinculada ao funil casado; cai na conta legada só se não houver match.
+    const adAccountIdFixed = matchedFunnel?.ad_account_id || "2e3aedf0-5934-4d13-a44b-962c8ff6587a";
 
     if (utm_campaign) {
       const { data: byId } = await supabase.from("campaigns").select("id, ad_account_id").eq("id", String(utm_campaign)).maybeSingle();
@@ -228,8 +293,6 @@ Deno.serve(async (req) => {
     }
 
     if (!matched_campaign_id) {
-      const { data: funnels } = await supabase.from("rd_funnels").select("id, ad_account_id, rd_funnel_id, utm_campaign_pattern, is_active").eq("user_id", userId).eq("is_active", true);
-      const funnelList = funnels || [];
       if (utm_campaign) {
         const m = funnelList.find((f) => {
           if (!f.utm_campaign_pattern) return false;
